@@ -169,6 +169,32 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
         // before the session starts rather than discovering at 3 a.m.
         private const uint LOW_CARD_FRAMES = 50;
 
+        // ---- Mid-session card watch ----
+        // The card can fill DURING a session, and ResolveSaveTarget runs only at Connect. Without this the
+        // plugin watches the card fill, says so, and keeps writing to it: reported on 2026-12-01, the card
+        // filled mid-session and every download failed until the camera was reconnected, at which point the
+        // connect-time fallback flipped to PC and the session recovered. Nothing about that needed a reconnect.
+        //
+        // Two facts make the mid-session flip possible, and both are already relied on elsewhere in this file:
+        // LMX_func_api_SetupFilesConfig_Set_Target works on an OPEN session - Disconnect calls it on a live
+        // session to restore the SD target before CloseSession - and the free-frame COUNT is live, not cached
+        // (it reads 1404, 1403, 1402 as frames are written; see ReadCardFreeFrames).
+        //
+        // Reading the card costs two undocumented Tether calls, so it is throttled: once every
+        // CARD_WATCH_EVERY exposures while there is plenty of room, then on EVERY exposure once the count
+        // falls below LOW_CARD_FRAMES. Zero is therefore seen on the exposure where it happens rather than up
+        // to CARD_WATCH_EVERY frames later, while a long session with a mostly empty card pays almost nothing.
+        //
+        // Only a count of exactly zero flips the target. An apparently EMPTY SLOT must never do it: past the
+        // first connect that reading cannot be told apart from a session that has just reopened (see
+        // CardReadingIsTrustworthy), and acting on it would override a perfectly good card - the exact failure
+        // the connect-time trust gate exists to prevent. A zero COUNT carries no such ambiguity, which is why
+        // ResolveSaveTarget already believes it without that gate. A withheld reading (null) is evidence of
+        // nothing and is ignored.
+        private int _exposuresSinceCardRead;
+        private bool _cardWatchFlipped;
+        private const int CARD_WATCH_EVERY = 10;
+
         private static bool SaveTargetUsesCard(ushort saveTarget) =>
             saveTarget == LumixCam.SAVE_TARGET_SD || saveTarget == LumixCam.SAVE_TARGET_PC_AND_SD;
 
@@ -282,6 +308,46 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
                                          "Your save-target setting is unchanged. Restart N.I.N.A. after fixing the card.");
             } catch { }
             return LumixCam.SAVE_TARGET_PC;
+        }
+
+        // Re-read the card mid-session and fall back to PC if it has filled. See the "Mid-session card watch"
+        // note above the fields for why this is safe on an open session and why only a zero COUNT may act.
+        //
+        // Called from StartExposure, on NINA's own thread - never from inside the capture callback, which is
+        // the same rule every other card read here follows.
+        private void WatchCardDuringSession() {
+            if (_cardWatchFlipped) { return; }                              // already on PC for this session
+            if (!SaveTargetUsesCard(_effectiveSaveTarget)) { return; }      // nothing being written to a card
+
+            // Every exposure once room is short, otherwise every CARD_WATCH_EVERY. A withheld previous
+            // reading (null) counts as "not short" so a body that will not answer is not polled every frame.
+            bool shortOnRoom = _lastKnownCardFreeFrames.HasValue
+                               && _lastKnownCardFreeFrames.Value < LOW_CARD_FRAMES;
+            if (!shortOnRoom && ++_exposuresSinceCardRead < CARD_WATCH_EVERY) { return; }
+            _exposuresSinceCardRead = 0;
+
+            uint? free = ReadCardFreeFrames();
+            if (free == null) { return; }        // the body would not say; guessing here would do harm
+            if (free.Value != 0) {
+                if (free.Value < LOW_CARD_FRAMES) {
+                    Logger.Warning($"[LumixCard] only {free.Value} frame(s) of room left on the SD card.");
+                }
+                return;
+            }
+
+            Logger.Warning("[LumixCard] the SD card filled up during this session. Falling back to PC so the " +
+                           "remaining exposures still arrive. The plugin setting is unchanged; restart " +
+                           "N.I.N.A. after clearing the card to write to it again.");
+            try {
+                Notification.ShowWarning("Lumix: the camera's SD card filled up, so the rest of this session saves to the PC." +
+                                         Environment.NewLine +
+                                         "Your save-target setting is unchanged. Restart N.I.N.A. after clearing the card.");
+            } catch { }
+            LumixCam.LMX_func_api_SetupFilesConfig_Set_Target(LumixCam.SAVE_TARGET_PC, out uint watchErr);
+            Logger.Info($"[LumixCard] save target switched to {LumixCam.SAVE_TARGET_PC} (0=SD,1=PC,2=PC+SD) " +
+                        $"mid-session, err={LumixError.Describe(watchErr)}.");
+            _effectiveSaveTarget = LumixCam.SAVE_TARGET_PC;
+            _cardWatchFlipped = true;
         }
 
         // Say where NINA shows it what the card reading means. Only warns when the target in force actually
@@ -989,6 +1055,9 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
                     _recheckCardCapacity = false;
                     ReportCardCapacity(_effectiveSaveTarget);
                 }
+                // Catch a card that fills DURING the session, before a frame is lost to it. Throttled; see
+                // the "Mid-session card watch" note above the fields.
+                WatchCardDuringSession();
                 if (_downloadExposure != null && _downloadExposure.Task.Status <= TaskStatus.Running) {
                     Notification.ShowWarning("Another exposure still in progress. Cancelling it to start another.");
                     Logger.Warning("An exposure was still in progress. Cancelling it to start another.");
@@ -1494,6 +1563,10 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
                         ushort wantedTgt = (ushort)Properties.Settings.Default.SaveTarget;
                         ushort saveTgt = ResolveSaveTarget(wantedTgt);
                         _effectiveSaveTarget = saveTgt;
+                        // A new connect re-resolves the target from scratch, so last session's mid-session
+                        // fallback must not persist: a card cleared before reconnecting has to be usable again.
+                        _cardWatchFlipped = false;
+                        _exposuresSinceCardRead = 0;
                         // From here on the card reading is a reconnect reading, and not to be believed.
                         _processHasConnectedBefore = true;
                         LumixCam.LMX_func_api_SetupFilesConfig_Set_Target(saveTgt, out retError);
