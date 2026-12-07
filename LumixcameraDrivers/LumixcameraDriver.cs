@@ -1,4 +1,4 @@
-using NINA.Core.Enum;
+﻿using NINA.Core.Enum;
 using NINA.ViewModel;
 using NINA.Core.Model.Equipment;
 using NINA.Core.Utility;
@@ -407,6 +407,51 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
             LMX_func_api_Skip_Object_Transfer(cb_event_param, out uint _skipErr);
         }
 
+        // An OBJCT event is not always an image. The GH5S announces the DCIM folder it has just created
+        // alongside the frame, and the SDK reports that object as FOLDER, 128 KB. Asking for its bytes is
+        // what produced the orphaned transfer behind the 2026-12-02 wedge and crash: every session opened
+        // with a Get_Object on a folder entry, which stalled ~7 s, returned 0, and left behind a transfer
+        // the SDK may finish much later into memory it has already freed - see
+        // docs/crash-analysis-2026-11-24.md. The format is already known before any transfer is requested,
+        // so such an object can be recognised and simply never fetched.
+        //
+        // Only formats that cannot be a still frame are listed. UNKNOWN is deliberately left out: nothing
+        // here has observed what the SDK reports it for, and the header check downstream already refuses
+        // junk, so excluding it would be a guess. HLG is a still format and must still be fetched.
+        private static bool IsNonImageObjectFormat(uint formatType) {
+            switch ((Lmx_def_lib_object_format)formatType) {
+                case Lmx_def_lib_object_format.LMX_DEF_OBJ_FORMAT_FOLDER:
+                case Lmx_def_lib_object_format.LMX_DEF_OBJ_FORMAT_MOVIE_MOV:
+                case Lmx_def_lib_object_format.LMX_DEF_OBJ_FORMAT_MOVIE_MP4:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        // Shared by both "this object is not our frame" paths: the one that never requested a transfer
+        // (non-image format) and the one whose transfer came back unusable. The bounded wait is
+        // deliberately identical for both, so a camera that only ever announced folders would still fail
+        // the frame here rather than stall until N.I.N.A.'s own exposure timeout.
+        private void IgnoreOrFailUnusableObject(uint handle, string detail) {
+            _unusableCount++;
+            if (_firstUnusableUtc == DateTime.MinValue) { _firstUnusableUtc = DateTime.UtcNow; }
+            TimeSpan waited = DateTime.UtcNow - _firstUnusableUtc;
+
+            if (waited > UNUSABLE_OBJECT_GRACE || _unusableCount >= UNUSABLE_OBJECT_LIMIT) {
+                // Terminal: stop waiting for a frame that is not coming and let the sequence see a capture
+                // error now, rather than stalling until N.I.N.A.'s exposure+20s timeout fires.
+                Logger.Error($"[LumixCapture] giving up on this frame: {_unusableCount} unusable object(s) " +
+                             $"in {waited.TotalSeconds:0.0}s, the last one {detail}. " +
+                             "Failing the exposure so the sequence can continue.");
+                FailExposure("The camera did not deliver a usable image for this exposure." + DescribeCardForFailure());
+                return;
+            }
+
+            Logger.Warning($"[LumixCapture] object 0x{handle:X} is not a usable image ({detail}) - ignoring, waiting for the real frame " +
+                           $"({_unusableCount} so far, {(UNUSABLE_OBJECT_GRACE - waited).TotalSeconds:0.0}s left before this frame is failed).");
+        }
+
         private void ExposureFinished(uint cb_event_param) {
             // With PC+SD, one frame fires both OBJCT_REQ_TRNSFER (cardless handle) and OBJCT_ADD (card handle);
             // process only the first so we don't download twice.
@@ -423,6 +468,15 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
             LMX_func_api_Get_Object_FileName(cb_event_param, ref fileNameArrStr, out retError);
             _lastFormat = formatType;
             Logger.Info($"[LumixCapture] object=0x{cb_event_param:X} format=0x{formatType:X} size={dataSize64}");
+            // Classify before fetching. A non-image object must never have its bytes requested - that request
+            // is the orphaned transfer this plugin used to create once per session. See IsNonImageObjectFormat.
+            if (IsNonImageObjectFormat(formatType)) {
+                Logger.Info($"[LumixCapture] object 0x{cb_event_param:X} is not an image (format=0x{formatType:X}, " +
+                            $"size={dataSize64}); not requesting its bytes, waiting for the real frame.");
+                ReleasePendingTransfer(cb_event_param);
+                IgnoreOrFailUnusableObject(cb_event_param, $"format=0x{formatType:X}, size={dataSize64}, no transfer requested");
+                return;
+            }
             if (dataSize64 == 0) {
                 // The camera raised a transfer event for an object that holds no data. Seen when the SD card is
                 // full and the save target includes SD: the card write has nowhere to go, so the frame never
@@ -475,23 +529,7 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
             // and keep awaiting the real frame — the valid RW2/JPEG arrives on the next OBJCT event.
             if (gr != LMX_BOOL_TRUE || !IsKnownImageHeader(xfer, dataSize)) {
                 ReleasePendingTransfer(cb_event_param);
-
-                _unusableCount++;
-                if (_firstUnusableUtc == DateTime.MinValue) { _firstUnusableUtc = DateTime.UtcNow; }
-                TimeSpan waited = DateTime.UtcNow - _firstUnusableUtc;
-
-                if (waited > UNUSABLE_OBJECT_GRACE || _unusableCount >= UNUSABLE_OBJECT_LIMIT) {
-                    // Terminal: stop waiting for a frame that is not coming and let the sequence see a capture
-                    // error now, rather than stalling until N.I.N.A.'s exposure+20s timeout fires.
-                    Logger.Error($"[LumixCapture] giving up on this frame: {_unusableCount} unusable object(s) " +
-                                 $"in {waited.TotalSeconds:0.0}s, the last one ret={gr}, format=0x{formatType:X}, size={dataSize}. " +
-                                 "Failing the exposure so the sequence can continue.");
-                    FailExposure("The camera did not deliver a usable image for this exposure." + DescribeCardForFailure());
-                    return;
-                }
-
-                Logger.Warning($"[LumixCapture] object 0x{cb_event_param:X} is not a usable image (ret={gr}, format=0x{formatType:X}, size={dataSize}) — ignoring, waiting for the real frame " +
-                               $"({_unusableCount} so far, {(UNUSABLE_OBJECT_GRACE - waited).TotalSeconds:0.0}s left before this frame is failed).");
+                IgnoreOrFailUnusableObject(cb_event_param, $"ret={gr}, format=0x{formatType:X}, size={dataSize}");
                 return;   // do NOT complete the exposure with junk data
             }
 
