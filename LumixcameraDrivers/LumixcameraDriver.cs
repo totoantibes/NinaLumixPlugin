@@ -1,4 +1,4 @@
-using NINA.Core.Enum;
+﻿using NINA.Core.Enum;
 using NINA.ViewModel;
 using NINA.Core.Model.Equipment;
 using NINA.Core.Utility;
@@ -169,6 +169,32 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
         // before the session starts rather than discovering at 3 a.m.
         private const uint LOW_CARD_FRAMES = 50;
 
+        // ---- Mid-session card watch ----
+        // The card can fill DURING a session, and ResolveSaveTarget runs only at Connect. Without this the
+        // plugin watches the card fill, says so, and keeps writing to it: reported on 2026-12-01, the card
+        // filled mid-session and every download failed until the camera was reconnected, at which point the
+        // connect-time fallback flipped to PC and the session recovered. Nothing about that needed a reconnect.
+        //
+        // Two facts make the mid-session flip possible, and both are already relied on elsewhere in this file:
+        // LMX_func_api_SetupFilesConfig_Set_Target works on an OPEN session - Disconnect calls it on a live
+        // session to restore the SD target before CloseSession - and the free-frame COUNT is live, not cached
+        // (it reads 1404, 1403, 1402 as frames are written; see ReadCardFreeFrames).
+        //
+        // Reading the card costs two undocumented Tether calls, so it is throttled: once every
+        // CARD_WATCH_EVERY exposures while there is plenty of room, then on EVERY exposure once the count
+        // falls below LOW_CARD_FRAMES. Zero is therefore seen on the exposure where it happens rather than up
+        // to CARD_WATCH_EVERY frames later, while a long session with a mostly empty card pays almost nothing.
+        //
+        // Only a count of exactly zero flips the target. An apparently EMPTY SLOT must never do it: past the
+        // first connect that reading cannot be told apart from a session that has just reopened (see
+        // CardReadingIsTrustworthy), and acting on it would override a perfectly good card - the exact failure
+        // the connect-time trust gate exists to prevent. A zero COUNT carries no such ambiguity, which is why
+        // ResolveSaveTarget already believes it without that gate. A withheld reading (null) is evidence of
+        // nothing and is ignored.
+        private int _exposuresSinceCardRead;
+        private bool _cardWatchFlipped;
+        private const int CARD_WATCH_EVERY = 10;
+
         private static bool SaveTargetUsesCard(ushort saveTarget) =>
             saveTarget == LumixCam.SAVE_TARGET_SD || saveTarget == LumixCam.SAVE_TARGET_PC_AND_SD;
 
@@ -284,6 +310,46 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
             return LumixCam.SAVE_TARGET_PC;
         }
 
+        // Re-read the card mid-session and fall back to PC if it has filled. See the "Mid-session card watch"
+        // note above the fields for why this is safe on an open session and why only a zero COUNT may act.
+        //
+        // Called from StartExposure, on NINA's own thread - never from inside the capture callback, which is
+        // the same rule every other card read here follows.
+        private void WatchCardDuringSession() {
+            if (_cardWatchFlipped) { return; }                              // already on PC for this session
+            if (!SaveTargetUsesCard(_effectiveSaveTarget)) { return; }      // nothing being written to a card
+
+            // Every exposure once room is short, otherwise every CARD_WATCH_EVERY. A withheld previous
+            // reading (null) counts as "not short" so a body that will not answer is not polled every frame.
+            bool shortOnRoom = _lastKnownCardFreeFrames.HasValue
+                               && _lastKnownCardFreeFrames.Value < LOW_CARD_FRAMES;
+            if (!shortOnRoom && ++_exposuresSinceCardRead < CARD_WATCH_EVERY) { return; }
+            _exposuresSinceCardRead = 0;
+
+            uint? free = ReadCardFreeFrames();
+            if (free == null) { return; }        // the body would not say; guessing here would do harm
+            if (free.Value != 0) {
+                if (free.Value < LOW_CARD_FRAMES) {
+                    Logger.Warning($"[LumixCard] only {free.Value} frame(s) of room left on the SD card.");
+                }
+                return;
+            }
+
+            Logger.Warning("[LumixCard] the SD card filled up during this session. Falling back to PC so the " +
+                           "remaining exposures still arrive. The plugin setting is unchanged; restart " +
+                           "N.I.N.A. after clearing the card to write to it again.");
+            try {
+                Notification.ShowWarning("Lumix: the camera's SD card filled up, so the rest of this session saves to the PC." +
+                                         Environment.NewLine +
+                                         "Your save-target setting is unchanged. Restart N.I.N.A. after clearing the card.");
+            } catch { }
+            LumixCam.LMX_func_api_SetupFilesConfig_Set_Target(LumixCam.SAVE_TARGET_PC, out uint watchErr);
+            Logger.Info($"[LumixCard] save target switched to {LumixCam.SAVE_TARGET_PC} (0=SD,1=PC,2=PC+SD) " +
+                        $"mid-session, err={LumixError.Describe(watchErr)}.");
+            _effectiveSaveTarget = LumixCam.SAVE_TARGET_PC;
+            _cardWatchFlipped = true;
+        }
+
         // Say where NINA shows it what the card reading means. Only warns when the target in force actually
         // writes to the card - on PC-only the card's state does not matter.
         private void WarnAboutCard(ushort saveTarget, uint? free) {
@@ -341,6 +407,51 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
             LMX_func_api_Skip_Object_Transfer(cb_event_param, out uint _skipErr);
         }
 
+        // An OBJCT event is not always an image. The GH5S announces the DCIM folder it has just created
+        // alongside the frame, and the SDK reports that object as FOLDER, 128 KB. Asking for its bytes is
+        // what produced the orphaned transfer behind the 2026-12-02 wedge and crash: every session opened
+        // with a Get_Object on a folder entry, which stalled ~7 s, returned 0, and left behind a transfer
+        // the SDK may finish much later into memory it has already freed - see
+        // docs/crash-analysis-2026-11-24.md. The format is already known before any transfer is requested,
+        // so such an object can be recognised and simply never fetched.
+        //
+        // Only formats that cannot be a still frame are listed. UNKNOWN is deliberately left out: nothing
+        // here has observed what the SDK reports it for, and the header check downstream already refuses
+        // junk, so excluding it would be a guess. HLG is a still format and must still be fetched.
+        private static bool IsNonImageObjectFormat(uint formatType) {
+            switch ((Lmx_def_lib_object_format)formatType) {
+                case Lmx_def_lib_object_format.LMX_DEF_OBJ_FORMAT_FOLDER:
+                case Lmx_def_lib_object_format.LMX_DEF_OBJ_FORMAT_MOVIE_MOV:
+                case Lmx_def_lib_object_format.LMX_DEF_OBJ_FORMAT_MOVIE_MP4:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        // Shared by both "this object is not our frame" paths: the one that never requested a transfer
+        // (non-image format) and the one whose transfer came back unusable. The bounded wait is
+        // deliberately identical for both, so a camera that only ever announced folders would still fail
+        // the frame here rather than stall until N.I.N.A.'s own exposure timeout.
+        private void IgnoreOrFailUnusableObject(uint handle, string detail) {
+            _unusableCount++;
+            if (_firstUnusableUtc == DateTime.MinValue) { _firstUnusableUtc = DateTime.UtcNow; }
+            TimeSpan waited = DateTime.UtcNow - _firstUnusableUtc;
+
+            if (waited > UNUSABLE_OBJECT_GRACE || _unusableCount >= UNUSABLE_OBJECT_LIMIT) {
+                // Terminal: stop waiting for a frame that is not coming and let the sequence see a capture
+                // error now, rather than stalling until N.I.N.A.'s exposure+20s timeout fires.
+                Logger.Error($"[LumixCapture] giving up on this frame: {_unusableCount} unusable object(s) " +
+                             $"in {waited.TotalSeconds:0.0}s, the last one {detail}. " +
+                             "Failing the exposure so the sequence can continue.");
+                FailExposure("The camera did not deliver a usable image for this exposure." + DescribeCardForFailure());
+                return;
+            }
+
+            Logger.Warning($"[LumixCapture] object 0x{handle:X} is not a usable image ({detail}) - ignoring, waiting for the real frame " +
+                           $"({_unusableCount} so far, {(UNUSABLE_OBJECT_GRACE - waited).TotalSeconds:0.0}s left before this frame is failed).");
+        }
+
         private void ExposureFinished(uint cb_event_param) {
             // With PC+SD, one frame fires both OBJCT_REQ_TRNSFER (cardless handle) and OBJCT_ADD (card handle);
             // process only the first so we don't download twice.
@@ -357,6 +468,15 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
             LMX_func_api_Get_Object_FileName(cb_event_param, ref fileNameArrStr, out retError);
             _lastFormat = formatType;
             Logger.Info($"[LumixCapture] object=0x{cb_event_param:X} format=0x{formatType:X} size={dataSize64}");
+            // Classify before fetching. A non-image object must never have its bytes requested - that request
+            // is the orphaned transfer this plugin used to create once per session. See IsNonImageObjectFormat.
+            if (IsNonImageObjectFormat(formatType)) {
+                Logger.Info($"[LumixCapture] object 0x{cb_event_param:X} is not an image (format=0x{formatType:X}, " +
+                            $"size={dataSize64}); not requesting its bytes, waiting for the real frame.");
+                ReleasePendingTransfer(cb_event_param);
+                IgnoreOrFailUnusableObject(cb_event_param, $"format=0x{formatType:X}, size={dataSize64}, no transfer requested");
+                return;
+            }
             if (dataSize64 == 0) {
                 // The camera raised a transfer event for an object that holds no data. Seen when the SD card is
                 // full and the save target includes SD: the card write has nowhere to go, so the frame never
@@ -409,23 +529,7 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
             // and keep awaiting the real frame — the valid RW2/JPEG arrives on the next OBJCT event.
             if (gr != LMX_BOOL_TRUE || !IsKnownImageHeader(xfer, dataSize)) {
                 ReleasePendingTransfer(cb_event_param);
-
-                _unusableCount++;
-                if (_firstUnusableUtc == DateTime.MinValue) { _firstUnusableUtc = DateTime.UtcNow; }
-                TimeSpan waited = DateTime.UtcNow - _firstUnusableUtc;
-
-                if (waited > UNUSABLE_OBJECT_GRACE || _unusableCount >= UNUSABLE_OBJECT_LIMIT) {
-                    // Terminal: stop waiting for a frame that is not coming and let the sequence see a capture
-                    // error now, rather than stalling until N.I.N.A.'s exposure+20s timeout fires.
-                    Logger.Error($"[LumixCapture] giving up on this frame: {_unusableCount} unusable object(s) " +
-                                 $"in {waited.TotalSeconds:0.0}s, the last one ret={gr}, format=0x{formatType:X}, size={dataSize}. " +
-                                 "Failing the exposure so the sequence can continue.");
-                    FailExposure("The camera did not deliver a usable image for this exposure." + DescribeCardForFailure());
-                    return;
-                }
-
-                Logger.Warning($"[LumixCapture] object 0x{cb_event_param:X} is not a usable image (ret={gr}, format=0x{formatType:X}, size={dataSize}) — ignoring, waiting for the real frame " +
-                               $"({_unusableCount} so far, {(UNUSABLE_OBJECT_GRACE - waited).TotalSeconds:0.0}s left before this frame is failed).");
+                IgnoreOrFailUnusableObject(cb_event_param, $"ret={gr}, format=0x{formatType:X}, size={dataSize}");
                 return;   // do NOT complete the exposure with junk data
             }
 
@@ -989,6 +1093,9 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
                     _recheckCardCapacity = false;
                     ReportCardCapacity(_effectiveSaveTarget);
                 }
+                // Catch a card that fills DURING the session, before a frame is lost to it. Throttled; see
+                // the "Mid-session card watch" note above the fields.
+                WatchCardDuringSession();
                 if (_downloadExposure != null && _downloadExposure.Task.Status <= TaskStatus.Running) {
                     Notification.ShowWarning("Another exposure still in progress. Cancelling it to start another.");
                     Logger.Warning("An exposure was still in progress. Cancelling it to start another.");
@@ -1494,6 +1601,10 @@ namespace Roberthasson.NINA.Lumixcamera.LumixcameraDrivers {
                         ushort wantedTgt = (ushort)Properties.Settings.Default.SaveTarget;
                         ushort saveTgt = ResolveSaveTarget(wantedTgt);
                         _effectiveSaveTarget = saveTgt;
+                        // A new connect re-resolves the target from scratch, so last session's mid-session
+                        // fallback must not persist: a card cleared before reconnecting has to be usable again.
+                        _cardWatchFlipped = false;
+                        _exposuresSinceCardRead = 0;
                         // From here on the card reading is a reconnect reading, and not to be believed.
                         _processHasConnectedBefore = true;
                         LumixCam.LMX_func_api_SetupFilesConfig_Set_Target(saveTgt, out retError);
