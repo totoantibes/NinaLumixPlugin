@@ -7,8 +7,8 @@ using System.Runtime.InteropServices;
 
 // [MANDATORY] The assembly versioning
 //Should be incremented for each new release build of a plugin
-[assembly: AssemblyVersion("1.3.1.2")]
-[assembly: AssemblyFileVersion("1.3.1.2")]
+[assembly: AssemblyVersion("1.3.1.3")]
+[assembly: AssemblyFileVersion("1.3.1.3")]
 
 // [MANDATORY] The name of your plugin
 [assembly: AssemblyTitle("LumixCamera")]
@@ -42,7 +42,7 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyMetadata("Tags", "camera lumix native")]
 
 //[Optional] A link that will show a log of all changes in between your plugin's versions
-[assembly: AssemblyMetadata("ChangelogURL", "https://github.com/totoantibes/NinaLumixPlugin")]
+[assembly: AssemblyMetadata("ChangelogURL", "https://github.com/totoantibes/NinaLumixPlugin/blob/master/CHANGELOG.md")]
 
 //[Optional] The url to a featured logo that will be displayed in the plugin list next to the name
 [assembly: AssemblyMetadata("FeaturedImageURL", "https://photorumors.com/wp-content/uploads/2016/07/Panasonic-Lumix-G-logo.jpg")]
@@ -69,7 +69,7 @@ Extended-mode features:
 * Image-quality control: automatically switches the camera to RAW on connect for full-quality colour frames (Prefer JPEG forces JPEG for the RAW-decode workaround). Standard mode cannot change image quality - it only warns if the camera captures JPEG instead of RAW
 * Battery information
 * Live camera-mode reading, including the C1-C3 custom presets
-* Save destination: SD card, directly to the PC (cardless), or both. If the card is missing or full when N.I.N.A. starts, the session saves to the PC instead of failing, and says so - your setting is left alone
+* Save destination: SD card, directly to the PC (cardless), or both. If the card is missing or full when N.I.N.A. starts, or fills during a session, the session saves to the PC instead of failing, and says so - your setting is left alone
 * A real capture-complete event instead of waiting on the SD-card file
 
 To enable extended mode: install LUMIX Tether, close it (it can't share the USB with N.I.N.A.), then tick 'Use LUMIX Tether extended features' in the options and reconnect. The DLL is auto-detected at the default install path, or a custom path can be set.

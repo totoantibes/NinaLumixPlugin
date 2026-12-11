@@ -1,5 +1,24 @@
 ﻿# LumixCamera
 
+## 1.3.1.3
+Two fixes, both of them seen on a camera mid-session rather than reasoned about.
+
+- **A card that fills during a session no longer takes the rest of the night with it.** The save
+  destination was decided once, when the camera connected, so a card that filled later was still
+  written to: every download failed from that point on, and only reconnecting the camera recovered
+  it - at which point the connect-time check flipped to the PC and the session carried on. Nothing
+  about that recovery needed a reconnect. The card is now re-read as the session runs - every tenth
+  exposure while there is room, and every exposure once fewer than fifty frames remain - so the
+  moment it reaches zero the session switches to saving on the PC and says so, in the log and on
+  screen. Your save-destination setting is left alone; restart N.I.N.A. after clearing the card to
+  write to it again.
+- **An announced object that cannot be an image is no longer fetched.** Some bodies announce the
+  DCIM folder they have just created alongside the frame, and the SDK reports it as a 128 KB folder
+  entry. Asking for its bytes stalled about seven seconds, returned nothing, and left behind a
+  transfer the SDK could finish much later into memory it had already released - the fault behind a
+  wedged session and the crash that followed it. The object's format is known before any transfer is
+  requested, so folders and movie files are now recognised and never fetched. A frame that genuinely
+  never arrives still fails the exposure rather than stalling, so a sequence moves on.
 ## 1.3.1.2
 Four fixes, all of them found or proven on a camera rather than reasoned about. Two came from
 review of 1.3.1.1 by the plugin-manifest maintainer; the other two were found while verifying
